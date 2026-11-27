@@ -88,23 +88,23 @@ window.renderEcco=async function(dados=exemplo){
  g.drawImage(bg,50,166,980,316);caixa(50,166,980,316,0,"#ffffff40");perfil(img);
  rotulo("PERFIL MUSICAL",325,263,24,"#284753","bold");
  titulo(nome,314,369,116,672);
- rotulo("Cápsula sonora de "+mes+" · "+ano,323,425,35,"#223e4e","normal",666);
+ rotulo(dados.periodoTexto || ("Cápsula sonora de "+mes+" · "+ano),323,425,35,"#223e4e","normal",666);
  caixa(50,482,980,61,0,vidro(482,61,"azul"));linha(50,482,1030,482,"#87aab5");linha(50,543,1030,543,"#9cb9c4");
  rotulo("♫",86,524,34,"#326c82");rotulo("Retrospectiva mensal",138,523,31,"#2e5667");
  [3,6,4,8,5,7,4,2].forEach((n,i)=>caixa(872+14*i,513-n*2,8,n*4,3,"#689cb3"));
  lista(82,"Artistas favoritos",artistas,"lima");lista(552,"Músicas favoritas",musicas,"aqua");
  // Contador de escuta inspirado nos visores de MiniDisc.
- const contagem=minutos==null; const quantia=Number(contagem?dados.scrobbles:minutos).toLocaleString("pt-BR");
+ const contagem=minutos==null; const quantia=dados.topSpotify?"≈ 4":Number(contagem?dados.scrobbles:minutos).toLocaleString("pt-BR");
  const metal=g.createLinearGradient(83,1084,243,1200);
  [[0,"#80999d"],[.22,"#fff"],[.4,"#bae7e9"],[.52,"#a6dce6"],[.68,"#faffdc"],[1,"#748f9e"]].forEach(([p,c])=>metal.addColorStop(p,c));
  bola(131,1143,49,49,"#8e9da5");bola(131,1143,47,47,metal);
  for(const r of [32,37,41]){g.beginPath();g.arc(131,1143,r,0,Math.PI*2);g.strokeStyle="#ffffff71";g.lineWidth=1;g.stroke()}
  bola(131,1143,13,13,"#8499a1");bola(131,1143,8,8,"#fcfdfb");
- rotulo(contagem?"Reproduções":"Tempo ouvindo",201,1143,36,"#293e4e","bold");
+ rotulo(dados.topSpotify?"Período do top":contagem?"Reproduções":"Tempo ouvindo",201,1143,36,"#293e4e","bold");
  [10,15,8,22,26,15,19,10,16,23,13,8,17,11,7].forEach((h,i)=>caixa(204+i*10,1168-h/2,5,h,2,i%4===0?"#9ab453":"#aecbd0"));
  painel(550,1090,442,104,17,grad(1090,104,[[0,"#d3dfc2"],[.16,"#e7f1d5"],[1,"#f4f8df"]]),"#9aaa94");
  g.save();g.textAlign="right";g.font="bold 58px Consolas, monospace";g.fillStyle="#344c39";
- const unidade=contagem?(dados.scrobbles===1?"scrobble":"scrobbles"):(Number(minutos)===1?"minuto":"minutos");
+ const unidade=dados.topSpotify?"semanas":contagem?(dados.scrobbles===1?"scrobble":"scrobbles"):(Number(minutos)===1?"minuto":"minutos");
  g.font="25px Trebuchet MS, sans-serif";const unidadeW=g.measureText(unidade).width;
  g.fillText(unidade,966,1161);g.font="bold 58px Consolas, monospace";g.fillText(quantia,951-unidadeW,1164,350-unidadeW);g.restore();
 

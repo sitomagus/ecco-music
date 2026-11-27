@@ -1,3 +1,8 @@
+import hashlib
+import secrets
+from urllib.parse import urlencode
+from cryptography.fernet import Fernet, InvalidToken
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 import asyncio
 import base64
 import io
@@ -26,9 +31,10 @@ help_text = """🎧 Ecco-music · Sua cápsula sonora
 
 /setnickname amora — nome no card
 /lastfm usuario — escolher perfil público
-/setspotify ID — identificar seu perfil Spotify
+/setspotify — conectar ou trocar a conta Spotify
 /capsula 2026-03 — gerar com Last.fm
-/spotify 2026-03 — gerar com o histórico do Spotify
+/spotify — gerar o top das últimas 4 semanas via login
+/spotify 2026-03 — usar arquivo para mês exato e minutos
 /apagar — apagar seu perfil salvo
 
 Sem mês, uso o último mês completo. Envie os comandos aqui no privado."""
@@ -57,7 +63,7 @@ async def enviar(m, dados, legenda):
         finally:
             await page.close()
     imagem = BufferedInputFile(base64.b64decode(url.split(",", 1)[1]), filename="Ecco-music.png")
-    await m.answer_document(imagem, caption=legenda)
+    await m.answer_photo(imagem, caption=legenda)
 
 @dp.message(CommandStart())
 @dp.message(Command("help", "ajuda"))
@@ -131,14 +137,112 @@ async def capsula(m: Message):
     except (aiohttp.ClientError, TimeoutError):
         await m.answer("O Last.fm não respondeu. Tente novamente.")
 
+def redirect_uri():
+    base = os.getenv("WEBHOOK_URL") or os.environ["RENDER_EXTERNAL_URL"]
+    return base.rstrip("/") + "/spotify/callback"
+
+def token_cipher():
+    key = hashlib.sha256(("ecco/spotify/" + os.environ["SPOTIFY_CLIENT_SECRET"]).encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+async def tokens(form):
+    auth = aiohttp.BasicAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"])
+    async with http.post("https://accounts.spotify.com/api/token", auth=auth, data=form) as resp:
+        if resp.status == 400:
+            raise ValueError("A autorização expirou. Use /setspotify para conectar novamente.")
+        if resp.status != 200:
+            raise ValueError("Falha ao acessar o Spotify. Confira as credenciais do aplicativo ou tente mais tarde.")
+        return await resp.json()
+
+async def iniciar_login(m):
+    if not all(os.getenv(k) for k in ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET")):
+        return await m.answer("O login do Spotify ainda precisa ser configurado no Render.")
+    state = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(state.encode()).hexdigest()
+    await db.execute("""INSERT INTO ecco_music_perfis(id,oauth_state,oauth_expira)
+        VALUES ($1,$2,now()+interval '10 minutes') ON CONFLICT(id) DO UPDATE
+        SET oauth_state=EXCLUDED.oauth_state, oauth_expira=EXCLUDED.oauth_expira""",
+        m.from_user.id, digest)
+    url = "https://accounts.spotify.com/authorize?" + urlencode(dict(
+        client_id=os.environ["SPOTIFY_CLIENT_ID"], response_type="code",
+        redirect_uri=redirect_uri(), scope="user-top-read", state=state, show_dialog="true"))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Entrar com Spotify", url=url)]])
+    await m.answer("Abra seu link pessoal em até 10 minutos e autorize a leitura do seu top musical.", reply_markup=kb)
+
+async def callback(request):
+    state = request.query.get("state", "")
+    digest = hashlib.sha256(state.encode()).hexdigest()
+    async with db.acquire() as conn, conn.transaction():
+        uid = await conn.fetchval("""UPDATE ecco_music_perfis SET oauth_state=NULL,oauth_expira=NULL
+            WHERE oauth_state=$1 AND oauth_expira>now() RETURNING id""", digest)
+        if uid is None:
+            return web.Response(status=400, text="Link usado ou expirado. Volte ao Telegram e envie /setspotify.")
+        code = request.query.get("code")
+        if not code or request.query.get("error"):
+            return web.Response(text="Login cancelado. Pode voltar ao Telegram.")
+        try:
+            result = await tokens(dict(grant_type="authorization_code", code=code, redirect_uri=redirect_uri()))
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            return web.Response(status=400, text="Não foi possível concluir. Confira a configuração e use /setspotify de novo.")
+        secret = token_cipher().encrypt(result["refresh_token"].encode()).decode()
+        await conn.execute("UPDATE ecco_music_perfis SET spotify_refresh=$2 WHERE id=$1", uid, secret)
+    return web.Response(text="Spotify conectado! Volte ao Telegram e envie /spotify para receber a foto.")
+
+async def acesso(uid):
+    async with db.acquire() as conn, conn.transaction():
+        saved = await conn.fetchval("SELECT spotify_refresh FROM ecco_music_perfis WHERE id=$1 FOR UPDATE", uid)
+        if not saved:
+            return None
+        refresh = token_cipher().decrypt(saved.encode()).decode()
+        result = await tokens(dict(grant_type="refresh_token", refresh_token=refresh))
+        if result.get("refresh_token"):
+            rotated = token_cipher().encrypt(result["refresh_token"].encode()).decode()
+            await conn.execute("UPDATE ecco_music_perfis SET spotify_refresh=$2 WHERE id=$1", uid, rotated)
+        return result["access_token"]
+
+async def top(access, tipo):
+    async with http.get("https://api.spotify.com/v1/me/top/" + tipo,
+                        headers={"Authorization":"Bearer " + access},
+                        params={"time_range":"short_term","limit":5}) as resp:
+        if resp.status == 403:
+            raise ValueError("Acesso recusado. Em modo de desenvolvimento, confira a lista de usuários no Spotify Dashboard.")
+        if resp.status == 429:
+            raise ValueError("O Spotify limitou os pedidos. Tente novamente mais tarde.")
+        if resp.status != 200:
+            raise ValueError("O Spotify não liberou o ranking. Tente novamente ou reconecte com /setspotify.")
+        return [item["name"] for item in (await resp.json())["items"]]
+
+@dp.message(Command("setspotify"))
+async def conectar(m: Message):
+    await iniciar_login(m)
+
 @dp.message(Command("spotify"))
 async def spotify(m: Message):
+    if argumento(m):
+        try:
+            mes, _ = periodo(argumento(m))
+        except ValueError as erro:
+            return await m.answer(str(erro))
+        return await m.answer(f"Para o mês exato e os minutos, envie o histórico com a legenda /spotify {mes:%Y-%m}. Para usar o login, envie apenas /spotify.")
+    if not os.getenv("SPOTIFY_CLIENT_SECRET") or not os.getenv("SPOTIFY_CLIENT_ID"):
+        return await iniciar_login(m)
     try:
-        inicio, _ = periodo(argumento(m))
-    except ValueError as e:
-        return await m.answer(str(e))
-    
-    await m.answer(f"Envie o arquivo com a legenda /spotify {inicio:%Y-%m}: um JSON ou um ZIP com todas as partes do mês, até 19 MB. O card usa apenas os arquivos enviados. Você pode pedir seu histórico em https://www.spotify.com/account/privacy/.")
+        access = await acesso(m.from_user.id)
+        if not access:
+            return await iniciar_login(m)
+        artistas, musicas = await asyncio.gather(top(access,"artists"),top(access,"tracks"))
+        if not artistas and not musicas:
+            return await m.answer("O Spotify ainda não retornou um ranking para as últimas semanas.")
+        p = await perfil(m)
+        dados = dict(nickname=(p["nick"] if p else None) or m.from_user.first_name, artistas=artistas,
+                     musicas=musicas, periodoTexto="Spotify · últimas 4 semanas", topSpotify=True)
+        await enviar(m, dados, "Spotify · Top pessoal de aproximadamente 4 semanas")
+    except InvalidToken:
+        await m.answer("Reconecte sua conta usando /setspotify.")
+    except ValueError as erro:
+        await m.answer(str(erro))
+    except (aiohttp.ClientError, TimeoutError):
+        await m.answer("O Spotify demorou para responder. Tente de novo.")
 
 @dp.message(F.document)
 async def documento(m: Message):
@@ -170,15 +274,6 @@ async def apagar(m: Message):
     await m.answer("Seu perfil foi apagado do banco do Ecco-music.")
 
 
-@dp.message(Command("setspotify"))
-async def setspotify(m: Message):
-    import re
-    valor = argumento(m).split("?", 1)[0].removeprefix("https://open.spotify.com/user/").rstrip("/")
-    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", valor):
-        return await m.answer("Use /setspotify seguido do ID ou link público do seu perfil.")
-    await salvar(m.from_user.id, "spotify", valor)
-    await m.answer("Perfil identificado. Para minutos ouvidos, envie o histórico usando /spotify.")
-
 async def status(request):
     return web.Response(text="Ecco-music online!")
 
@@ -194,6 +289,7 @@ async def recursos(app):
             timeout=aiohttp.ClientTimeout(total=30)) as http, async_playwright() as pw:
         await db.execute("""CREATE TABLE IF NOT EXISTS ecco_music_perfis(
             id BIGINT PRIMARY KEY, nick TEXT, lastfm TEXT, spotify TEXT)""")
+        await db.execute("""ALTER TABLE ecco_music_perfis ADD COLUMN IF NOT EXISTS spotify_refresh TEXT, ADD COLUMN IF NOT EXISTS oauth_state TEXT, ADD COLUMN IF NOT EXISTS oauth_expira TIMESTAMPTZ""")
         browser = await pw.chromium.launch(args=["--disable-dev-shm-usage"])
         try:
             await bot.set_webhook(base + "/webhook", secret_token=secret,
@@ -210,10 +306,11 @@ def servidor():
     app["bot"] = bot
     app.cleanup_ctx.append(recursos)
     app.router.add_get("/", status)
+    app.router.add_get("/spotify/callback", callback)
     secret = hashlib.sha256(("ecco-webhook:" + token).encode()).hexdigest()
     SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret,
                          handle_in_background=True).register(app, path="/webhook")
     return app
 
 if __name__ == "__main__":
-    web.run_app(servidor(), host="0.0.0.0", port=int(os.getenv("PORT","10000")))
+    web.run_app(servidor(), access_log=None, host="0.0.0.0", port=int(os.getenv("PORT","10000")))
