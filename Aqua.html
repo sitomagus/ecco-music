@@ -104,7 +104,7 @@ window.renderEcco=async function(dados=exemplo){
  [10,15,8,22,26,15,19,10,16,23,13,8,17,11,7].forEach((h,i)=>caixa(204+i*10,1168-h/2,5,h,2,i%4===0?"#9ab453":"#aecbd0"));
  painel(550,1090,442,104,17,grad(1090,104,[[0,"#d3dfc2"],[.16,"#e7f1d5"],[1,"#f4f8df"]]),"#9aaa94");
  g.save();g.textAlign="right";g.font="bold 58px Consolas, monospace";g.fillStyle="#344c39";
- const unidade=dados.topSpotify?"semanas":contagem?(dados.scrobbles===1?"scrobble":"scrobbles"):(Number(minutos)===1?"minuto":"minutos");
+ const unidade=dados.spotifyMensal?(dados.scrobbles===1?"play":"plays"):dados.topSpotify?"semanas":contagem?(dados.scrobbles===1?"scrobble":"scrobbles"):(Number(minutos)===1?"minuto":"minutos");
  g.font="25px Trebuchet MS, sans-serif";const unidadeW=g.measureText(unidade).width;
  g.fillText(unidade,966,1161);g.font="bold 58px Consolas, monospace";g.fillText(quantia,951-unidadeW,1164,350-unidadeW);g.restore();
 

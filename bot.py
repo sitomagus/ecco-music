@@ -27,17 +27,27 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 dp = Dispatcher()
 dp.message.filter(F.chat.type == "private")
-help_text = """🎧 Ecco-music · Sua cápsula sonora
+help_text = """🫧 <b>Ｅｃｃｏ－ｍｕｓｉｃ</b>  ⟡  💿
+<i>teu mês em modo replay</i>  𓇼
 
-/setnickname amora — nome no card
-/lastfm usuario — escolher perfil público
-/setspotify — conectar ou trocar a conta Spotify
-/capsula 2026-03 — gerar com Last.fm
-/spotify — gerar o top das últimas 4 semanas via login
-/spotify 2026-03 — usar arquivo para mês exato e minutos
-/apagar — apagar seu perfil salvo
+Oi! Qual foi a música que ficou no repeat? Conecta teu perfil e eu monto tua cápsula mensal pra mandar aqui em foto. (˶ᵔ ᵕ ᵔ˶) ♪
 
-Sem mês, uso o último mês completo. Envie os comandos aqui no privado."""
+🟢 <b>Spotify</b>
+/setspotify · entrar ou trocar de conta
+/spotify · gerar a cápsula do último mês completo
+<blockquote>Quer escolher o mês? Copia <code>/spotify 2026-11</code> e troca o ano e o mês.</blockquote>
+<i>O login mostra os plays disponíveis. Pra ver os minutos ouvidos, envia teu histórico em JSON ou ZIP com o comando do mês na legenda.</i>
+
+🌐 <b>Last.fm</b>
+<code>/lastfm seu_usuario</code> · vincular teu perfil
+/capsula · ver os artistas, músicas e scrobbles do último mês completo
+<code>/capsula 2026-11</code> · escolher outro mês
+
+🐬 <b>Teu perfil</b>
+<code>/setnickname apelido</code> · trocar o nome que aparece no card
+/apagar · apagar teu perfil salvo
+
+🎧 <i>Pra abrir este menu de novo, toca em</i> /ajuda <i>ou</i> /help"""
 jobs = asyncio.Semaphore(1)
 
 async def salvar(uid, campo, valor):
@@ -63,28 +73,28 @@ async def enviar(m, dados, legenda):
         finally:
             await page.close()
     imagem = BufferedInputFile(base64.b64decode(url.split(",", 1)[1]), filename="Ecco-music.png")
-    await m.answer_photo(imagem, caption=legenda)
+    await m.reply_photo(imagem, caption=legenda)
 
 @dp.message(CommandStart())
 @dp.message(Command("help", "ajuda"))
 async def ajuda(m: Message):
-    await m.answer(help_text)
+    await m.reply(help_text, parse_mode="HTML")
 
 @dp.message(Command("setnickname"))
 async def nickname(m: Message):
     nome = argumento(m)
     if not nome or len(nome)>40 or not nome.isprintable():
-        return await m.answer("Use /setnickname seguido de um apelido de até 40 caracteres.")
+        return await m.reply("Use /setnickname seguido de um apelido de até 40 caracteres.")
     await salvar(m.from_user.id, "nick", nome)
-    await m.answer(f"Apelido salvo: {nome}")
+    await m.reply(f"Apelido salvo: {nome}")
 
 @dp.message(Command("lastfm"))
 async def vincular(m: Message):
     nome = argumento(m)
     if not nome or len(nome)>64 or any(c.isspace() for c in nome):
-        return await m.answer("Use /lastfm com o nome do seu perfil público.")
+        return await m.reply("Use /lastfm com o nome do seu perfil público.")
     await salvar(m.from_user.id, "lastfm", nome)
-    await m.answer(f"Perfil escolhido: {nome}. Use /capsula para gerar o card.")
+    await m.reply(f"Perfil escolhido: {nome}. Use /capsula para gerar o card.")
 
 last_call = 0.0
 api_lock = asyncio.Lock()
@@ -112,9 +122,9 @@ async def pagina(nome, inicio, fim, numero):
 async def capsula(m: Message):
     p = await perfil(m)
     if not p or not p["lastfm"]:
-        return await m.answer("Primeiro escolha seu perfil com /lastfm usuario.")
+        return await m.reply("Primeiro escolha seu perfil com /lastfm usuario.")
     if not os.getenv("LASTFM_API_KEY"):
-        return await m.answer("Configure LASTFM_API_KEY no bot para usar essa fonte.")
+        return await m.reply("Configure LASTFM_API_KEY no bot para usar essa fonte.")
     try:
         inicio, fim = periodo(argumento(m))
         de = int(inicio.timestamp())
@@ -133,9 +143,9 @@ async def capsula(m: Message):
         dados = ranking.card(inicio, (p["nick"] if p else None) or m.from_user.first_name, False)
         await enviar(m, dados, f"Last.fm · {p['lastfm']} · {inicio:%m/%Y} · reproduções registradas")
     except ValueError as e:
-        await m.answer(str(e))
+        await m.reply(str(e))
     except (aiohttp.ClientError, TimeoutError):
-        await m.answer("O Last.fm não respondeu. Tente novamente.")
+        await m.reply("O Last.fm não respondeu. Tente novamente.")
 
 def redirect_uri():
     base = os.getenv("WEBHOOK_URL") or os.environ["RENDER_EXTERNAL_URL"]
@@ -156,7 +166,7 @@ async def tokens(form):
 
 async def iniciar_login(m):
     if not all(os.getenv(k) for k in ("SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET")):
-        return await m.answer("O login do Spotify ainda precisa ser configurado no Render.")
+        return await m.reply("O login do Spotify ainda precisa ser configurado no Render.")
     state = secrets.token_urlsafe(32)
     digest = hashlib.sha256(state.encode()).hexdigest()
     await db.execute("""INSERT INTO ecco_music_perfis(id,oauth_state,oauth_expira)
@@ -165,9 +175,9 @@ async def iniciar_login(m):
         m.from_user.id, digest)
     url = "https://accounts.spotify.com/authorize?" + urlencode(dict(
         client_id=os.environ["SPOTIFY_CLIENT_ID"], response_type="code",
-        redirect_uri=redirect_uri(), scope="user-top-read", state=state, show_dialog="true"))
+        redirect_uri=redirect_uri(), scope="user-read-recently-played", state=state, show_dialog="true"))
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Entrar com Spotify", url=url)]])
-    await m.answer("Abra seu link pessoal em até 10 minutos e autorize a leitura do seu top musical.", reply_markup=kb)
+    await m.reply("Abra seu link pessoal em até 10 minutos e autorize a leitura das suas reproduções recentes.", reply_markup=kb)
 
 async def callback(request):
     state = request.query.get("state", "")
@@ -200,17 +210,50 @@ async def acesso(uid):
             await conn.execute("UPDATE ecco_music_perfis SET spotify_refresh=$2 WHERE id=$1", uid, rotated)
         return result["access_token"]
 
-async def top(access, tipo):
-    async with http.get("https://api.spotify.com/v1/me/top/" + tipo,
-                        headers={"Authorization":"Bearer " + access},
-                        params={"time_range":"short_term","limit":5}) as resp:
-        if resp.status == 403:
-            raise ValueError("Acesso recusado. Em modo de desenvolvimento, confira a lista de usuários no Spotify Dashboard.")
-        if resp.status == 429:
-            raise ValueError("O Spotify limitou os pedidos. Tente novamente mais tarde.")
-        if resp.status != 200:
-            raise ValueError("O Spotify não liberou o ranking. Tente novamente ou reconecte com /setspotify.")
-        return [item["name"] for item in (await resp.json())["items"]]
+async def mensal_spotify(access, inicio, fim, apelido):
+    from datetime import datetime
+    de = int(inicio.timestamp() * 1000)
+    cursor = min(int(time.time() * 1000) + 1, int(fim.timestamp() * 1000))
+    ranking = Ranking()
+    alcancou_inicio = False
+    while cursor > de:
+        async with http.get("https://api.spotify.com/v1/me/player/recently-played",
+                            headers={"Authorization": "Bearer " + access},
+                            params={"before": cursor, "limit": 50}) as resp:
+            if resp.status in (401, 403):
+                raise ValueError("Use /setspotify e autorize a leitura das reproduções recentes. Confira o acesso do usuário no Spotify Dashboard.")
+            if resp.status == 429:
+                raise ValueError("O Spotify limitou as consultas. Tente novamente mais tarde.")
+            if resp.status != 200:
+                raise ValueError("Falha ao consultar o histórico do Spotify. Tente novamente.")
+            items = (await resp.json()).get("items", [])
+        if not items:
+            break
+        anterior = cursor
+        for row in items:
+            stamp = round(datetime.fromisoformat(row["played_at"].replace("Z","+00:00")).timestamp()*1000)
+            anterior = min(anterior, stamp)
+            if stamp < de:
+                alcancou_inicio = True
+            track = row.get("track") or {}
+            artists = track.get("artists") or []
+            if de <= stamp < cursor and artists and track.get("name"):
+                ranking.somar(artists[0]["name"], track["name"])
+        if anterior >= cursor:
+            break
+        cursor = anterior
+        if cursor <= de:
+            alcancou_inicio = True
+    if not ranking.faixas:
+        raise ValueError(f"O Spotify não retornou reproduções de {inicio:%m/%Y} pelo login. Para gerar a cápsula desse mês, envie o histórico exportado com a legenda /spotify {inicio:%Y-%m}.")
+    dados = ranking.card(inicio, apelido, False)
+    dados["spotifyMensal"] = True
+    periodo_label = f"{inicio:%m/%Y}"
+    cobertura = "reproduções disponíveis" if alcancou_inicio else "histórico parcial"
+    if fim.timestamp() > time.time():
+        cobertura += " · mês em andamento"
+    dados["periodoTexto"] = f"Spotify · {periodo_label} · {cobertura}"
+    return dados, f"Spotify · {periodo_label} · {cobertura}. Contagem de reproduções retornadas pelo Spotify."
 
 @dp.message(Command("setspotify"))
 async def conectar(m: Message):
@@ -218,45 +261,39 @@ async def conectar(m: Message):
 
 @dp.message(Command("spotify"))
 async def spotify(m: Message):
-    if argumento(m):
-        try:
-            mes, _ = periodo(argumento(m))
-        except ValueError as erro:
-            return await m.answer(str(erro))
-        return await m.answer(f"Para o mês exato e os minutos, envie o histórico com a legenda /spotify {mes:%Y-%m}. Para usar o login, envie apenas /spotify.")
+    try:
+        inicio, fim = periodo(argumento(m))
+    except ValueError as erro:
+        return await m.reply(str(erro))
     if not os.getenv("SPOTIFY_CLIENT_SECRET") or not os.getenv("SPOTIFY_CLIENT_ID"):
         return await iniciar_login(m)
     try:
         access = await acesso(m.from_user.id)
         if not access:
             return await iniciar_login(m)
-        artistas, musicas = await asyncio.gather(top(access,"artists"),top(access,"tracks"))
-        if not artistas and not musicas:
-            return await m.answer("O Spotify ainda não retornou um ranking para as últimas semanas.")
         p = await perfil(m)
-        dados = dict(nickname=(p["nick"] if p else None) or m.from_user.first_name, artistas=artistas,
-                     musicas=musicas, periodoTexto="Spotify · últimas 4 semanas", topSpotify=True)
-        await enviar(m, dados, "Spotify · Top pessoal de aproximadamente 4 semanas")
+        dados, legenda = await mensal_spotify(access, inicio, fim, (p['nick'] if p else None) or m.from_user.first_name)
+        await enviar(m, dados, legenda)
     except InvalidToken:
-        await m.answer("Reconecte sua conta usando /setspotify.")
+        await m.reply("Reconecte sua conta usando /setspotify.")
     except ValueError as erro:
-        await m.answer(str(erro))
+        await m.reply(str(erro))
     except (aiohttp.ClientError, TimeoutError):
-        await m.answer("O Spotify demorou para responder. Tente de novo.")
+        await m.reply("O Spotify demorou para responder. Tente de novo.")
 
 @dp.message(F.document)
 async def documento(m: Message):
     p = await perfil(m)
     partes = (m.caption or "").strip().split(maxsplit=1)
     if not partes or partes[0] != "/spotify":
-        return await m.answer("Envie o histórico com a legenda /spotify AAAA-MM.")
+        return await m.reply("Envie o histórico com a legenda /spotify AAAA-MM.")
     try:
         inicio, fim = periodo(partes[1] if len(partes) == 2 else "")
     except ValueError as e:
-        return await m.answer(str(e))
+        return await m.reply(str(e))
     doc = m.document
     if (doc.file_size or 0)>19_000_000 or not (doc.file_name or "").lower().endswith((".zip",".json")):
-        return await m.answer("Envie um JSON ou ZIP do histórico musical com até 19 MB.")
+        return await m.reply("Envie um JSON ou ZIP do histórico musical com até 19 MB.")
     arquivo = io.BytesIO()
     await m.bot.download(doc, destination=arquivo)
 
@@ -264,14 +301,14 @@ async def documento(m: Message):
         rank = await asyncio.to_thread(importar, arquivo.getvalue(), inicio, fim)
         dados = rank.card(inicio, (p["nick"] if p else None) or m.from_user.first_name, True)
     except (ValueError, KeyError, TypeError, AttributeError, RuntimeError, OSError, zipfile.BadZipFile):
-        return await m.answer("Não encontrei histórico musical válido nesse período. Confira o mês e os JSONs de streaming enviados.")
+        return await m.reply("Não encontrei histórico musical válido nesse período. Confira o mês e os JSONs de streaming enviados.")
     conta = f" · {p['spotify']}" if p and p["spotify"] else ""
     await enviar(m, dados, f"Spotify{conta} · {inicio:%m/%Y} · tempo ouvido no histórico enviado")
 
 @dp.message(Command("apagar"))
 async def apagar(m: Message):
     await db.execute("DELETE FROM ecco_music_perfis WHERE id=$1", m.from_user.id)
-    await m.answer("Seu perfil foi apagado do banco do Ecco-music.")
+    await m.reply("Seu perfil foi apagado do banco do Ecco-music.")
 
 
 async def status(request):
