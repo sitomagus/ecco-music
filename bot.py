@@ -2,12 +2,14 @@ import asyncio
 import base64
 import io
 import os
-import sqlite3
+import asyncpg
 import time
 import zipfile
 from pathlib import Path
 
 import aiohttp
+from aiohttp import web
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import BufferedInputFile, Message
@@ -24,22 +26,22 @@ help_text = """🎧 Ecco-music · Sua cápsula sonora
 
 /setnickname amora — nome no card
 /lastfm usuario — escolher perfil público
+/setspotify ID — identificar seu perfil Spotify
 /capsula 2026-03 — gerar com Last.fm
 /spotify 2026-03 — gerar com o histórico do Spotify
 /apagar — apagar seu perfil salvo
 
 Sem mês, uso o último mês completo. Envie os comandos aqui no privado."""
-jobs = asyncio.Semaphore(2)
+jobs = asyncio.Semaphore(1)
 
-def salvar(uid, **campos):
-    with db:
-        db.execute("INSERT OR IGNORE INTO perfis(id) VALUES (?)", (uid,))
-        for campo, valor in campos.items():
-            assert campo in {"nick", "lastfm", "mes_spotify"}
-            db.execute(f"UPDATE perfis SET {campo}=? WHERE id=?", (valor, uid))
+async def salvar(uid, campo, valor):
+    if campo not in {"nick", "lastfm", "spotify"}:
+        raise ValueError("Campo de perfil inválido")
+    await db.execute(f"""INSERT INTO ecco_music_perfis(id,{campo}) VALUES ($1,$2)
+        ON CONFLICT(id) DO UPDATE SET {campo}=EXCLUDED.{campo}""", uid, valor)
 
-def perfil(m):
-    return db.execute("SELECT * FROM perfis WHERE id=?", (m.from_user.id,)).fetchone()
+async def perfil(m):
+    return await db.fetchrow("SELECT * FROM ecco_music_perfis WHERE id=$1", m.from_user.id)
 
 def argumento(m):
     partes = m.text.split(maxsplit=1)
@@ -67,7 +69,7 @@ async def nickname(m: Message):
     nome = argumento(m)
     if not nome or len(nome)>40 or not nome.isprintable():
         return await m.answer("Use /setnickname seguido de um apelido de até 40 caracteres.")
-    salvar(m.from_user.id, nick=nome)
+    await salvar(m.from_user.id, "nick", nome)
     await m.answer(f"Apelido salvo: {nome}")
 
 @dp.message(Command("lastfm"))
@@ -75,7 +77,7 @@ async def vincular(m: Message):
     nome = argumento(m)
     if not nome or len(nome)>64 or any(c.isspace() for c in nome):
         return await m.answer("Use /lastfm com o nome do seu perfil público.")
-    salvar(m.from_user.id, lastfm=nome)
+    await salvar(m.from_user.id, "lastfm", nome)
     await m.answer(f"Perfil escolhido: {nome}. Use /capsula para gerar o card.")
 
 last_call = 0.0
@@ -102,7 +104,7 @@ async def pagina(nome, inicio, fim, numero):
 
 @dp.message(Command("capsula"))
 async def capsula(m: Message):
-    p = perfil(m)
+    p = await perfil(m)
     if not p or not p["lastfm"]:
         return await m.answer("Primeiro escolha seu perfil com /lastfm usuario.")
     if not os.getenv("LASTFM_API_KEY"):
@@ -122,7 +124,7 @@ async def capsula(m: Message):
             if numero >= int(lote.get("@attr", {}).get("totalPages", 0)):
                 break
             numero += 1
-        dados = ranking.card(inicio, p["nick"] or m.from_user.first_name, False)
+        dados = ranking.card(inicio, (p["nick"] if p else None) or m.from_user.first_name, False)
         await enviar(m, dados, f"Last.fm · {p['lastfm']} · {inicio:%m/%Y} · reproduções registradas")
     except ValueError as e:
         await m.answer(str(e))
@@ -135,51 +137,83 @@ async def spotify(m: Message):
         inicio, _ = periodo(argumento(m))
     except ValueError as e:
         return await m.answer(str(e))
-    salvar(m.from_user.id, mes_spotify=inicio.strftime("%Y-%m"))
-    await m.answer(f"Envie o histórico musical para {inicio:%m/%Y}: um JSON ou um ZIP com todas as partes do mês, até 19 MB. O card usa apenas os arquivos enviados. Você pode pedir seu histórico em https://www.spotify.com/account/privacy/.")
+    
+    await m.answer(f"Envie o arquivo com a legenda /spotify {inicio:%Y-%m}: um JSON ou um ZIP com todas as partes do mês, até 19 MB. O card usa apenas os arquivos enviados. Você pode pedir seu histórico em https://www.spotify.com/account/privacy/.")
 
 @dp.message(F.document)
 async def documento(m: Message):
-    p = perfil(m)
-    if not p or not p["mes_spotify"]:
-        return await m.answer("Escolha o mês com /spotify AAAA-MM antes de enviar o histórico.")
+    p = await perfil(m)
+    partes = (m.caption or "").strip().split(maxsplit=1)
+    if not partes or partes[0] != "/spotify":
+        return await m.answer("Envie o histórico com a legenda /spotify AAAA-MM.")
+    try:
+        inicio, fim = periodo(partes[1] if len(partes) == 2 else "")
+    except ValueError as e:
+        return await m.answer(str(e))
     doc = m.document
     if (doc.file_size or 0)>19_000_000 or not (doc.file_name or "").lower().endswith((".zip",".json")):
         return await m.answer("Envie um JSON ou ZIP do histórico musical com até 19 MB.")
     arquivo = io.BytesIO()
     await m.bot.download(doc, destination=arquivo)
-    inicio, fim = periodo(p["mes_spotify"])
+
     try:
         rank = await asyncio.to_thread(importar, arquivo.getvalue(), inicio, fim)
-        dados = rank.card(inicio, p["nick"] or m.from_user.first_name, True)
+        dados = rank.card(inicio, (p["nick"] if p else None) or m.from_user.first_name, True)
     except (ValueError, KeyError, TypeError, AttributeError, RuntimeError, OSError, zipfile.BadZipFile):
         return await m.answer("Não encontrei histórico musical válido nesse período. Confira o mês e os JSONs de streaming enviados.")
-    await enviar(m, dados, f"Spotify · {inicio:%m/%Y} · tempo ouvido no histórico enviado")
+    conta = f" · {p['spotify']}" if p and p["spotify"] else ""
+    await enviar(m, dados, f"Spotify{conta} · {inicio:%m/%Y} · tempo ouvido no histórico enviado")
 
 @dp.message(Command("apagar"))
 async def apagar(m: Message):
-    with db:
-        db.execute("DELETE FROM perfis WHERE id=?", (m.from_user.id,))
+    await db.execute("DELETE FROM ecco_music_perfis WHERE id=$1", m.from_user.id)
     await m.answer("Seu perfil foi apagado do banco do Ecco-music.")
 
-async def main():
+
+@dp.message(Command("setspotify"))
+async def setspotify(m: Message):
+    import re
+    valor = argumento(m).split("?", 1)[0].removeprefix("https://open.spotify.com/user/").rstrip("/")
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", valor):
+        return await m.answer("Use /setspotify seguido do ID ou link público do seu perfil.")
+    await salvar(m.from_user.id, "spotify", valor)
+    await m.answer("Perfil identificado. Para minutos ouvidos, envie o histórico usando /spotify.")
+
+async def status(request):
+    return web.Response(text="Ecco-music online!")
+
+async def recursos(app):
     global db, browser, http
-    token = os.getenv("BOT_TOKEN")
-    if not token:
-        raise SystemExit("Preencha BOT_TOKEN no arquivo .env.")
-    db = sqlite3.connect(ROOT / "perfis.sqlite3")
-    db.row_factory = sqlite3.Row
-    db.execute("CREATE TABLE IF NOT EXISTS perfis(id INTEGER PRIMARY KEY, nick TEXT, lastfm TEXT, mes_spotify TEXT)")
-    try:
-        async with Bot(token) as bot, aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session, async_playwright() as pw:
-            http = session
-            browser = await pw.chromium.launch()
-            try:
-                await dp.start_polling(bot, close_bot_session=False)
-            finally:
-                await browser.close()
-    finally:
-        db.close()
+    import hashlib
+    token = os.environ["BOT_TOKEN"]
+    secret = hashlib.sha256(("ecco-webhook:" + token).encode()).hexdigest()
+    base = (os.getenv("WEBHOOK_URL") or os.environ["RENDER_EXTERNAL_URL"]).rstrip("/")
+    bot = app["bot"]
+    async with asyncpg.create_pool(os.environ["DATABASE_URL"], min_size=0, max_size=3,
+                                   statement_cache_size=0) as db, aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=30)) as http, async_playwright() as pw:
+        await db.execute("""CREATE TABLE IF NOT EXISTS ecco_music_perfis(
+            id BIGINT PRIMARY KEY, nick TEXT, lastfm TEXT, spotify TEXT)""")
+        browser = await pw.chromium.launch(args=["--disable-dev-shm-usage"])
+        try:
+            await bot.set_webhook(base + "/webhook", secret_token=secret,
+                                  allowed_updates=["message"], max_connections=2)
+            yield
+        finally:
+            await browser.close()
+
+def servidor():
+    import hashlib
+    token = os.environ["BOT_TOKEN"]
+    bot = Bot(token)
+    app = web.Application()
+    app["bot"] = bot
+    app.cleanup_ctx.append(recursos)
+    app.router.add_get("/", status)
+    secret = hashlib.sha256(("ecco-webhook:" + token).encode()).hexdigest()
+    SimpleRequestHandler(dispatcher=dp, bot=bot, secret_token=secret,
+                         handle_in_background=True).register(app, path="/webhook")
+    return app
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    web.run_app(servidor(), host="0.0.0.0", port=int(os.getenv("PORT","10000")))
